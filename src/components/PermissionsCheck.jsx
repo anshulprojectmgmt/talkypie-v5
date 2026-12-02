@@ -17,7 +17,8 @@ const PermissionsCheck = () => {
   const location = useLocation();
   const queryParams = new URLSearchParams(location.search);
   const { setCharacteristic, isConnected } = useESP32();
-  const { setStream } = useMicrophone();
+  const { acquireMicrophone, stream } = useMicrophone();
+  const [microphones, setMicrophones] = useState([]);
 
   const [microphoneStatus, setMicrophoneStatus] = useState("pending"); // pending, granted, denied
   const [esp32Status, setEsp32Status] = useState("pending"); // pending, connected, failed
@@ -40,6 +41,29 @@ const PermissionsCheck = () => {
   const toyName = queryParams.get("toyName");
   const customTranscript = queryParams.get("customTranscript") === "true";
 
+  useEffect(() => {
+    let cancelled = false;
+    const refreshInputs = async () => {
+      if (!navigator.mediaDevices?.enumerateDevices) return;
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        if (!cancelled) setMicrophones(devices.filter(
+          (device) => device.kind === "audioinput" && device.deviceId
+        ));
+      } catch {
+        // The permission button remains available if enumeration is restricted.
+      }
+    };
+    if (stream?.active) setMicrophoneStatus("granted");
+    else setMicrophoneStatus("pending");
+    void refreshInputs();
+    navigator.mediaDevices?.addEventListener("devicechange", refreshInputs);
+    return () => {
+      cancelled = true;
+      navigator.mediaDevices?.removeEventListener("devicechange", refreshInputs);
+    };
+  }, [stream]);
+
   // Update ESP32 status based on global state
   useEffect(() => {
     if (isConnected) {
@@ -47,22 +71,22 @@ const PermissionsCheck = () => {
     }
   }, [isConnected]);
 
-  const requestMicrophonePermission = async () => {
+  const requestMicrophonePermission = async (deviceId) => {
     try {
       setIsChecking(true);
       setErrorMessage("");
 
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      setStream(stream); // Store the stream in context
-
+      await acquireMicrophone(deviceId ?? (stream?.active ? undefined : ""));
       setMicrophoneStatus("granted");
+      const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+      setMicrophones(devices.filter((device) => device.kind === "audioinput"));
       console.log("Microphone permission granted");
     } catch (error) {
       console.error("Microphone permission denied:", error);
-      setMicrophoneStatus("denied");
-      setErrorMessage(
-        "Microphone access is required for voice interaction with Talkypie."
-      );
+      setMicrophoneStatus(stream?.active ? "granted" : "denied");
+      setErrorMessage(deviceId
+        ? "That microphone could not be opened. Check its connection or select another input."
+        : "Microphone access is required for voice interaction with Talkypie.");
     } finally {
       setIsChecking(false);
     }
@@ -204,7 +228,7 @@ const PermissionsCheck = () => {
   };
 
   // const canProceed = microphoneStatus === 'granted' && esp32Status === 'connected';
-  const canProceed = true;
+  const canProceed = !isChecking;
   const getStatusIcon = (status) => {
     switch (status) {
       case "granted":
@@ -275,9 +299,40 @@ const PermissionsCheck = () => {
               {getStatusText(microphoneStatus, "microphone")}
             </p>
 
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-3">
+                Microphone
+                <select
+                  className="mt-1 block w-full rounded border border-gray-300 p-2"
+                  value={stream?.getAudioTracks()[0]?.getSettings().deviceId || ""}
+                  onChange={(event) => requestMicrophonePermission(event.target.value)}
+                  disabled={isChecking || !stream?.active || microphones.length === 0}
+                >
+                  <option value="" disabled>
+                    {stream?.active ? "Select a microphone" : "Grant microphone access to choose an input"}
+                  </option>
+                  {stream?.active && microphones.length === 0 && (
+                    <option value={stream.getAudioTracks()[0]?.getSettings().deviceId || ""}>
+                      {stream.getAudioTracks()[0]?.label || "Current microphone"}
+                    </option>
+                  )}
+                  {microphones.map((device, index) => (
+                    <option key={device.deviceId} value={device.deviceId}>
+                      {device.label || "Microphone " + (index + 1)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {!stream?.active && (
+                <p className="text-sm text-gray-600 mb-3">
+                  Grant access below to list your microphones. Pair your Bluetooth microphone in your device settings first.
+                </p>
+              )}
+            </div>
+
             {microphoneStatus === "pending" && (
               <button
-                onClick={requestMicrophonePermission}
+                onClick={() => requestMicrophonePermission()}
                 disabled={isChecking}
                 className="w-full py-2 px-4 bg-blue-600 text-white font-medium rounded-lg hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition-all duration-300"
               >
@@ -289,7 +344,7 @@ const PermissionsCheck = () => {
 
             {microphoneStatus === "denied" && (
               <button
-                onClick={requestMicrophonePermission}
+                onClick={() => requestMicrophonePermission()}
                 className="w-full py-2 px-4 bg-blue-600 text-white font-medium rounded-lg hover:bg-blue-700 transition-all duration-300"
               >
                 Try Again

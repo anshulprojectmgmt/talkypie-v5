@@ -5,6 +5,15 @@ import { MdToys } from 'react-icons/md';
 
 const Settings = () => {
   const navigate = useNavigate();
+  const [showConversation, setShowConversation] = useState(
+    () => localStorage.getItem('talkypie_show_conversation') === 'true'
+  );
+  const [vapiNoiseCancellation, setVapiNoiseCancellation] = useState(
+    () => localStorage.getItem('talkypie_vapi_noise_cancellation') === 'true'
+  );
+  const [browserNoiseSuppression, setBrowserNoiseSuppression] = useState(
+    () => localStorage.getItem('talkypie_browser_noise_suppression') === 'true'
+  );
   const [selectedAssistant, setSelectedAssistant] = useState('vapi');
   const [editingField, setEditingField] = useState(null);
   const [settings, setSettings] = useState({
@@ -228,6 +237,63 @@ const Settings = () => {
         </div>
 
         <div className="space-y-8">
+          <div className="bg-gray-50 rounded-xl p-6 border border-gray-200">
+            <h3 className="text-xl font-bold text-gray-900 mb-3">Testing</h3>
+            <label className="flex items-center gap-3 text-gray-800">
+              <input
+                type="checkbox"
+                checked={showConversation}
+                onChange={(event) => {
+                  const enabled = event.target.checked;
+                  localStorage.setItem('talkypie_show_conversation', String(enabled));
+                  setShowConversation(enabled);
+                  window.dispatchEvent(new Event('talkypie-conversation-setting'));
+                }}
+                className="h-5 w-5"
+              />
+              Show live conversation text
+            </label>
+            <p className="text-sm text-gray-600 mt-2">
+              Shows recognized speech from you and Talkypie on the conversation page.
+              Saves automatically on this browser. Conversation text is kept only while that page is open.
+            </p>
+          </div>
+
+          <div className="bg-gray-50 rounded-xl p-6 border border-gray-200">
+            <h3 className="text-xl font-bold text-gray-900 mb-3">Voice input</h3>
+            <label className="flex items-center gap-3 text-gray-800 mb-3">
+              <input type="checkbox" className="h-5 w-5"
+                checked={browserNoiseSuppression}
+                onChange={(event) => {
+                  const enabled = event.target.checked;
+                  localStorage.setItem('talkypie_browser_noise_suppression', String(enabled));
+                  setBrowserNoiseSuppression(enabled);
+                }} />
+              Enable Chrome microphone noise suppression
+            </label>
+            <p className="text-sm text-gray-600 mb-3">
+              Off by default for distance testing. Saves automatically.
+              The microphone is reopened with this setting on the next call or microphone selection.
+            </p>
+            <label className="flex items-center gap-3 text-gray-800">
+              <input
+                type="checkbox"
+                checked={vapiNoiseCancellation}
+                onChange={(event) => {
+                  const enabled = event.target.checked;
+                  localStorage.setItem('talkypie_vapi_noise_cancellation', String(enabled));
+                  setVapiNoiseCancellation(enabled);
+                }}
+                className="h-5 w-5"
+              />
+              Enable Vapi noise cancellation
+            </label>
+            <p className="text-sm text-gray-600 mt-2">
+              Off by default to preserve quiet speech. Turn on in noisy environments.
+              Saves automatically and applies to the next call.
+            </p>
+          </div>
+
           {/* Toy Configuration */}
           <div className="bg-gradient-to-r from-purple-50 to-pink-50 rounded-xl p-6 border border-purple-200">
             <div className="flex items-center gap-3 mb-4">

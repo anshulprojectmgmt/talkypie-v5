@@ -2,6 +2,7 @@ import React, { useEffect, useState, useRef } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { usePorcupine } from "@picovoice/porcupine-react";
 import Vapi from "@vapi-ai/web";
+import { WebVoiceProcessor } from "@picovoice/web-voice-processor";
 import {
   FiPhoneCall,
   FiPhoneOff,
@@ -22,23 +23,19 @@ import { useMicrophone } from "./contexts/MicrophoneContext";
 import { apiRequest, isUnauthorizedError } from "./config/api";
 import { useAuth } from "./contexts/AuthContext";
 
-// Initialize Vapi instance
-let vapi;
-
 const VoiceWidget = () => {
   // Microphone context
-  const { stream, setStream } = useMicrophone();
+  const { stream, acquireMicrophone, releaseMicrophone } = useMicrophone();
 
   // Microphone mute state
   const [isMicMuted, setIsMicMuted] = useState(false);
 
   const toggleMicrophone = () => {
     if (
-      typeof vapi !== "undefined" &&
-      vapi &&
-      typeof vapi.setMuted === "function"
+      vapiRef.current &&
+      typeof vapiRef.current.setMuted === "function"
     ) {
-      vapi.setMuted(!isMicMuted);
+      vapiRef.current.setMuted(!isMicMuted);
       setIsMicMuted((prev) => !prev);
       console.log(
         !isMicMuted ? "Microphone muted (Vapi)" : "Microphone unmuted (Vapi)",
@@ -62,6 +59,10 @@ const VoiceWidget = () => {
   } = useESP32();
 
   const vapiRef = useRef(null);
+  const callTrackRef = useRef(null);
+  const connectingRef = useRef(false);
+  const mountedRef = useRef(false);
+  const wakeProcessorRef = useRef(Promise.resolve());
   const errorAudioIntervalRef = useRef(null);
 
   // Ref for the intro audio loop to ensure we can clear it reliably
@@ -103,6 +104,34 @@ const VoiceWidget = () => {
   const [assistantError, setAssistantError] = useState("");
   const [finalPrompt, setFinalPrompt] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
+  const [showConversation, setShowConversation] = useState(
+    () => localStorage.getItem("talkypie_show_conversation") === "true"
+  );
+  const conversationEnabledRef = useRef(showConversation);
+  const [conversation, setConversation] = useState([]);
+  const conversationBoxRef = useRef(null);
+
+  useEffect(() => {
+    const syncConversationSetting = () => {
+      const enabled = localStorage.getItem("talkypie_show_conversation") === "true";
+      conversationEnabledRef.current = enabled;
+      setShowConversation(enabled);
+      if (!enabled) setConversation([]);
+    };
+    window.addEventListener("storage", syncConversationSetting);
+    window.addEventListener("focus", syncConversationSetting);
+    window.addEventListener("talkypie-conversation-setting", syncConversationSetting);
+    return () => {
+      window.removeEventListener("storage", syncConversationSetting);
+      window.removeEventListener("focus", syncConversationSetting);
+      window.removeEventListener("talkypie-conversation-setting", syncConversationSetting);
+    };
+  }, []);
+
+  useEffect(() => {
+    const box = conversationBoxRef.current;
+    if (box) box.scrollTop = box.scrollHeight;
+  }, [conversation, showConversation]);
 
   const isAssistantOnRef = useRef(isAssistantOn);
   const inactivityTimeoutRef = useRef(null);
@@ -110,12 +139,6 @@ const VoiceWidget = () => {
   const wakeUpAudioRef = useRef(null);
   const deepgramSocketRef = useRef(null);
   const mediaRecorderRef = useRef(null);
-  const mediaStreamRef = useRef(null);
-  const assistantSpeakingRef = useRef(false);
-  const userSpeakingRef = useRef(false);
-  const userSilenceTimerRef = useRef(null);
-  const assistantOutputMutedRef = useRef(false);
-  const interruptFallbackTimeoutRef = useRef(null);
   const vapiEventHandlersRef = useRef(null);
 
   const DEEPGRAM_API_KEY = "2434d902a6a617075faae7044e92fca628228f9a";
@@ -136,7 +159,6 @@ const VoiceWidget = () => {
     init,
     start,
     stop,
-    release,
   } = usePorcupine();
 
   const porcupineKeyword = {
@@ -289,7 +311,6 @@ const VoiceWidget = () => {
       const newAssistantId = response.assistantId;
       const receivedFinalPrompt = response.finalPrompt;
 
-      vapi = new Vapi(vapiPublicKey);
       setAssistantId(newAssistantId);
       setFinalPrompt(receivedFinalPrompt || "");
       setAssistantStatus("created");
@@ -343,13 +364,19 @@ const VoiceWidget = () => {
 
   // Cleanup on unmount
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       stopErrorAudioInterval();
       stopIntroAudio();
       detachVapiEventHandlers();
-      resetBargeInState();
+      const client = vapiRef.current;
+      vapiRef.current = null;
+      client?.stop().catch(() => {});
+      callTrackRef.current?.stop();
+      releaseMicrophone();
     };
-  }, []);
+  }, [releaseMicrophone]);
 
   const sendBlinkCommand = async () => {
     try {
@@ -381,54 +408,17 @@ const VoiceWidget = () => {
     }
   };
 
-  const clearUserSilenceTimer = () => {
-    if (userSilenceTimerRef.current) {
-      clearTimeout(userSilenceTimerRef.current);
-      userSilenceTimerRef.current = null;
-    }
-  };
-
-  const clearInterruptFallbackTimeout = () => {
-    if (interruptFallbackTimeoutRef.current) {
-      clearTimeout(interruptFallbackTimeoutRef.current);
-      interruptFallbackTimeoutRef.current = null;
-    }
-  };
-
-  const setAssistantOutputMuted = (shouldMute) => {
-    if (!vapi || typeof vapi.send !== "function") return;
-    if (assistantOutputMutedRef.current === shouldMute) return;
-
-    try {
-      vapi.send({
-        type: "control",
-        control: shouldMute ? "mute-assistant" : "unmute-assistant",
-      });
-      assistantOutputMutedRef.current = shouldMute;
-      console.log(
-        shouldMute
-          ? "Assistant audio muted for barge-in."
-          : "Assistant audio unmuted.",
-      );
-    } catch (e) {
-      console.warn(
-        `Failed to ${shouldMute ? "mute" : "unmute"} assistant audio:`,
-        e,
-      );
-    }
-  };
-
   const removeVapiListener = (eventName, handler) => {
-    if (!vapi || typeof handler !== "function") return;
+    if (!vapiRef.current || typeof handler !== "function") return;
 
     try {
-      if (typeof vapi.removeListener === "function") {
-        vapi.removeListener(eventName, handler);
+      if (typeof vapiRef.current.removeListener === "function") {
+        vapiRef.current.removeListener(eventName, handler);
         return;
       }
 
-      if (typeof vapi.off === "function") {
-        vapi.off(eventName, handler);
+      if (typeof vapiRef.current.off === "function") {
+        vapiRef.current.off(eventName, handler);
       }
     } catch (e) {
       console.warn(`Failed to remove Vapi listener for ${eventName}:`, e);
@@ -445,113 +435,34 @@ const VoiceWidget = () => {
     vapiEventHandlersRef.current = null;
   };
 
-  const resetBargeInState = () => {
-    clearInterruptFallbackTimeout();
-    clearUserSilenceTimer();
-    userSpeakingRef.current = false;
-    assistantSpeakingRef.current = false;
+  const idleMicrophone = isFormSubmitted && assistantStatus === "created" &&
+    stream?.active && !isAssistantOn && !isLoading &&
+    !mediaDetection && !wakeWordDetected;
 
-    if (assistantOutputMutedRef.current) {
-      setAssistantOutputMuted(false);
-    }
-    assistantOutputMutedRef.current = false;
-  };
-
-  // Interrupt logic
-  const interruptAssistantResponse = () => {
-    if (
-      !vapi ||
-      !isAssistantOnRef.current ||
-      !assistantSpeakingRef.current ||
-      !userSpeakingRef.current
-    ) {
-      return;
-    }
-
-    clearInterruptFallbackTimeout();
-    interruptFallbackTimeoutRef.current = setTimeout(() => {
-      interruptFallbackTimeoutRef.current = null;
-
-      if (
-        !vapi ||
-        !isAssistantOnRef.current ||
-        !assistantSpeakingRef.current ||
-        !userSpeakingRef.current
-      ) {
-        return;
-      }
-
-      try {
-        if (typeof vapi.interrupt === "function") {
-          vapi.interrupt();
-          console.log("Vapi interrupt invoked due to user speech.");
-          return;
-        }
-
-        if (typeof vapi.pause === "function") {
-          vapi.pause();
-          console.log("Vapi pause invoked due to user speech.");
-          return;
-        }
-
-        setAssistantOutputMuted(true);
-      } catch (e) {
-        console.warn("Failed to interrupt assistant response:", e);
-      }
-    }, 120);
-  };
-
-  const markUserStoppedSpeaking = () => {
-    clearInterruptFallbackTimeout();
-    clearUserSilenceTimer();
-    userSpeakingRef.current = false;
-
-    if (assistantOutputMutedRef.current) {
-      setAssistantOutputMuted(false);
-    }
-  };
-
-  const markUserSpeaking = ({ shouldInterrupt = true } = {}) => {
-    userSpeakingRef.current = true;
-    clearUserSilenceTimer();
-
-    if (shouldInterrupt) {
-      interruptAssistantResponse();
-    }
-
-    userSilenceTimerRef.current = setTimeout(() => {
-      markUserStoppedSpeaking();
-    }, 750);
-  };
-
-  // Porcupine Init
   useEffect(() => {
-    if (isFormSubmitted && assistantStatus === "created") {
-      init(porcupineKey, porcupineKeyword, porcupineModel)
-        .then(() => {
-          start();
-        })
-        .catch((err) => {
-          console.error("Error initializing Porcupine:", err);
-        });
-    }
-    return () => release();
-  }, [init, start, release, isFormSubmitted, porcupineKey, assistantStatus]);
+    if (!idleMicrophone) return;
+    let cancelled = false;
+    const deviceId = stream.getAudioTracks()[0]?.getSettings().deviceId;
+    // Serialize subscriptions so a quick reconnect cannot stop the new listener.
+    const run = wakeProcessorRef.current.then(async () => {
+      if (cancelled) return;
+      WebVoiceProcessor.setOptions({ deviceId });
+      await init(porcupineKey, porcupineKeyword, porcupineModel);
+      if (!cancelled) await start();
+    });
+    wakeProcessorRef.current = run.catch((err) => console.error("Wake word setup failed:", err));
+    return () => {
+      cancelled = true;
+      wakeProcessorRef.current = wakeProcessorRef.current.then(async () => {
+        if (mountedRef.current) await stop();
+      }).catch((err) => console.error("Wake word cleanup failed:", err));
+    };
+  }, [init, start, stop, idleMicrophone, stream, porcupineKey]);
 
   // Deepgram + Wake Audio
   useEffect(() => {
-    if (
-      !isFormSubmitted ||
-      assistantStatus !== "created" ||
-      mediaDetection ||
-      wakeWordDetected ||
-      isAssistantOn ||
-      isAssistantOnRef.current ||
-      isLoading
-    )
-      return;
-
-    console.log("🔁 Assistant idle — Starting wake audio + Deepgram");
+    if (!idleMicrophone) return;
+    let cancelled = false;
 
     const audio = new Audio("/wake up.mp3");
     audio.loop = false;
@@ -583,14 +494,10 @@ const VoiceWidget = () => {
 
         socket.onopen = async () => {
           try {
-            const stream = await navigator.mediaDevices.getUserMedia({
-              audio: true,
-            });
-            mediaStreamRef.current = stream;
-
-            const recorder = new MediaRecorder(stream, {
-              mimeType: "audio/webm",
-            });
+            if (cancelled || !stream.active) return;
+            const recorder = new MediaRecorder(stream, MediaRecorder.isTypeSupported("audio/webm")
+              ? { mimeType: "audio/webm" }
+              : undefined);
             mediaRecorderRef.current = recorder;
 
             recorder.ondataavailable = (e) =>
@@ -604,7 +511,7 @@ const VoiceWidget = () => {
         };
 
         socket.onmessage = ({ data }) => {
-          if (isAssistantOnRef.current) return;
+          if (cancelled || isAssistantOnRef.current) return;
 
           const transcript =
             JSON.parse(
@@ -640,6 +547,7 @@ const VoiceWidget = () => {
 
     return () => {
       console.log("🧹 Cleanup Deepgram + Audio");
+      cancelled = true;
       audio.pause?.();
       clearInterval(intervalId);
 
@@ -650,16 +558,8 @@ const VoiceWidget = () => {
       ) {
         mediaRecorderRef.current.stop();
       }
-      mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
     };
-  }, [
-    isFormSubmitted,
-    assistantStatus,
-    mediaDetection,
-    wakeWordDetected,
-    isAssistantOn,
-    isLoading,
-  ]);
+  }, [idleMicrophone, stream]);
 
   useEffect(() => {
     if (keywordDetection) {
@@ -683,16 +583,16 @@ const VoiceWidget = () => {
 
     const audio = new Audio("/connect.mp3");
     currentIntroAudioRef.current = audio; // Track this audio
-    await audio.play();
-
-    await new Promise((resolve) => {
-      audio.onended = () => {
-        console.log("wait until intro audio finished");
-        resolve();
-      };
-    });
+    try {
+      await audio.play();
+    } catch {
+      // A browser may block the optional cue during automatic startup.
+      return;
+    }
+    if (!mountedRef.current || currentIntroAudioRef.current !== audio) return;
 
     await sendBlinkCommand();
+    if (!mountedRef.current || currentIntroAudioRef.current !== audio) return;
 
     // Loop the intro audio every 5 seconds until speech starts
     // Storing ID in Ref so we can clear it reliably
@@ -704,17 +604,6 @@ const VoiceWidget = () => {
         .catch((e) => console.log("Intro loop play error", e));
       console.log("Playing intro audio loop...");
     }, 5000);
-
-    // Setup listener to stop this loop when assistant speaks
-    if (vapi) {
-      vapi.once("speech-start", async () => {
-        console.log("speech-start called only once");
-        stopIntroAudio(); // THIS CLEARS THE LOOP
-        console.log("Assistant has started speaking.");
-        sendOnCommand();
-        console.log("Eva connected. Stopped repeating audio.");
-      });
-    }
   };
 
   // Start listener for wake word
@@ -768,38 +657,51 @@ const VoiceWidget = () => {
     setIsLoading(true);
     try {
       detachVapiEventHandlers();
-      resetBargeInState();
 
       const assistantOverrides = {
         firstMessageInterruptionsEnabled: true,
         stopSpeakingPlan: {
           numWords: 0,
-          voiceSeconds: 0.12,
-          backoffSeconds: 0.35,
+          voiceSeconds: 0.2,
+          backoffSeconds: 0.6,
         },
       };
 
-      const call = await vapi.start(assistantId, assistantOverrides);
-      console.log("Call started:", call);
-      setIsLoading(false);
-      setIsAssistantOn(true);
-      isAssistantOnRef.current = true;
+      await wakeProcessorRef.current;
+      if (!mountedRef.current) return;
+      const microphone = await acquireMicrophone();
+      if (!mountedRef.current) return;
+      const input = microphone.getAudioTracks()[0];
+      if (input?.readyState !== "live") throw new Error("The selected microphone is unavailable.");
+      const track = input.clone();
+      callTrackRef.current = track;
+      setConversation([]);
+      const client = new Vapi(vapiPublicKey, undefined, undefined, { audioSource: track });
+      vapiRef.current = client;
+      let ended = false;
+      const finishCall = () => {
+        if (ended) return;
+        ended = true;
+        if (vapiRef.current !== client) return;
+        detachVapiEventHandlers();
+        stopIntroAudio();
+        track.stop();
+        callTrackRef.current = null;
+        vapiRef.current = null;
+        isAssistantOnRef.current = false;
+        setIsAssistantOn(false);
+        setIsMicMuted(false);
+        setIsLoading(false);
+        setWakeWordDetected(false);
+        setMediaDetect(false);
+      };
 
       const handleAssistantSpeechStart = () => {
-        assistantSpeakingRef.current = true;
         stopIntroAudio();
-        if (!userSpeakingRef.current && assistantOutputMutedRef.current) {
-          setAssistantOutputMuted(false);
-        }
         sendOnCommand();
       };
 
       const handleAssistantSpeechEnd = () => {
-        assistantSpeakingRef.current = false;
-        clearInterruptFallbackTimeout();
-        if (!userSpeakingRef.current && assistantOutputMutedRef.current) {
-          setAssistantOutputMuted(false);
-        }
         sendBlinkCommand();
       };
 
@@ -815,19 +717,10 @@ const VoiceWidget = () => {
               return;
             }
 
-            if (message.role === "user") {
-              if (message.status === "started") {
-                markUserSpeaking();
-              } else {
-                markUserStoppedSpeaking();
-              }
-              return;
-            }
+            if (message.role === "user") return;
           }
 
           if (message?.type === "user-interrupted") {
-            assistantSpeakingRef.current = false;
-            markUserSpeaking({ shouldInterrupt: false });
             sendBlinkCommand();
             return;
           }
@@ -842,11 +735,26 @@ const VoiceWidget = () => {
             message.role === "user" ||
             message.role === "speaker" ||
             message.role === 0;
+          if (conversationEnabledRef.current && text) {
+            const role = isUser ? "user" : (
+              message.role === "assistant" || message.role === "bot" ? "assistant" : null
+            );
+            if (role) {
+              const final = message.transcriptType === "final" ||
+                message.type === "transcript[transcriptType='final']";
+              setConversation((previous) => {
+                const entries = [...previous];
+                const draftIndex = entries.findLastIndex(
+                  (entry) => entry.role === role && !entry.final
+                );
+                const entry = { role, text: message.transcript.trim(), final };
+                if (draftIndex >= 0) entries[draftIndex] = entry;
+                else entries.push(entry);
+                return entries.slice(-200);
+              });
+            }
+          }
           if (!isUser) return;
-
-          markUserSpeaking({
-            shouldInterrupt: assistantSpeakingRef.current,
-          });
 
           if (message.transcriptType !== "final" || !text) return;
 
@@ -863,11 +771,13 @@ const VoiceWidget = () => {
       };
 
       const handleCallEnd = () => {
-        console.log("Call ended event received");
-        detachVapiEventHandlers();
-        resetBargeInState();
-        if (isAssistantOnRef.current) {
-          toggleAssistant();
+        finishCall();
+        void endCallProcessing();
+      };
+      const handleError = (event) => {
+        console.error("Vapi call error:", event?.type);
+        if (!isAssistantOnRef.current) {
+          setErrorMessage(event?.error?.message || "Could not connect the voice call. Try Connect again.");
         }
       };
 
@@ -876,22 +786,83 @@ const VoiceWidget = () => {
         "speech-end": handleAssistantSpeechEnd,
         message: handleMessage,
         "call-end": handleCallEnd,
+        error: handleError,
       };
 
-      vapi.on("speech-start", handleAssistantSpeechStart);
-      vapi.on("speech-end", handleAssistantSpeechEnd);
+      vapiRef.current.on("speech-start", handleAssistantSpeechStart);
+      vapiRef.current.on("speech-end", handleAssistantSpeechEnd);
 
       try {
-        vapi.on("message", handleMessage);
+        vapiRef.current.on("message", handleMessage);
       } catch (e) {
         console.warn("Vapi message register failed:", e);
       }
 
-      vapi.once("call-end", handleCallEnd);
+      client.once("call-end", handleCallEnd);
+      client.on("error", handleError);
+
+      const call = await client.start(assistantId, assistantOverrides);
+      if (!mountedRef.current || ended) {
+        await client.stop();
+        return;
+      }
+      if (!call) throw new Error("Could not connect the voice call. Try Connect again.");
+      // The installed SDK enables Daily noise cancellation during start().
+      // Apply the user's preference after that setup, through the public API.
+      const noiseCancellationEnabled =
+        localStorage.getItem("talkypie_vapi_noise_cancellation") === "true";
+      const daily = client.getDailyCallObject();
+      if (!daily) throw new Error("The microphone connection is unavailable. Try Connect again.");
+      try {
+        // Rebind our managed input after the SDK has initialized its processor.
+        // This is the same capture source used by the local microphone recording.
+        const processorType = noiseCancellationEnabled ? "noise-cancellation" : "none";
+        await daily.updateInputSettings({
+          audio: {
+            settings: { customTrack: track },
+            processor: { type: processorType },
+          },
+        });
+        const applied = await daily.getInputSettings();
+        if (applied.audio?.processor?.type !== processorType) {
+          throw new Error("Microphone processing did not apply.");
+        }
+        if (track.readyState !== "live" || !track.enabled) {
+          throw new Error("The selected microphone stopped during connection.");
+        }
+        client.setMuted(false);
+        setIsMicMuted(false);
+        const published = daily.participants().local?.tracks?.audio;
+        const publishedTrack = published?.persistentTrack || published?.track;
+        if (publishedTrack?.readyState === "ended" || published?.state === "blocked") {
+          throw new Error("The microphone could not be published.");
+        }
+        const selectedDevice = track.getSettings().deviceId;
+        const publishedDevice = publishedTrack?.getSettings().deviceId;
+        if (selectedDevice && publishedDevice && selectedDevice !== publishedDevice) {
+          throw new Error("The call selected a different microphone.");
+        }
+      } catch {
+        throw new Error("Could not connect the selected microphone with its audio settings. Check microphone access and try Connect again.");
+      }
+      if (!mountedRef.current || ended) {
+        await client.stop();
+        return;
+      }
+      stopIntroAudio();
+      setIsLoading(false);
+      setIsAssistantOn(true);
+      isAssistantOnRef.current = true;
     } catch (error) {
       console.error("Error starting call:", error);
+      if (!mountedRef.current) return;
+      setErrorMessage(error?.message || "Could not start the voice call.");
       detachVapiEventHandlers();
-      resetBargeInState();
+      const client = vapiRef.current;
+      vapiRef.current = null;
+      client?.stop().catch(() => {});
+      callTrackRef.current?.stop();
+      callTrackRef.current = null;
       setIsLoading(false);
       stopIntroAudio(); // CRITICAL: Stop sound if call fails
       setWakeWordDetected(false);
@@ -931,11 +902,13 @@ const VoiceWidget = () => {
       // Stop the intro loop if it's running!
       stopIntroAudio();
       detachVapiEventHandlers();
-      resetBargeInState();
 
-      vapi.setMuted(false);
       setIsMicMuted(false);
-      vapi.stop();
+      const client = vapiRef.current;
+      vapiRef.current = null;
+      client?.stop().catch(() => {});
+      callTrackRef.current?.stop();
+      callTrackRef.current = null;
       setIsAssistantOn(false);
       isAssistantOnRef.current = false;
 
@@ -947,11 +920,25 @@ const VoiceWidget = () => {
       setMediaDetect(false);
     } else {
       // --- TURNING ON ---
+      if (connectingRef.current) return;
+      connectingRef.current = true;
+      setErrorMessage("");
       setIsLoading(true);
-      await introAudio();
-      startVapiAssistant();
+      void introAudio();
+      try {
+        await startVapiAssistant();
+      } finally {
+        connectingRef.current = false;
+      }
     }
   };
+
+  useEffect(() => {
+    if (isAssistantOn && !stream?.active) {
+      setErrorMessage("The selected microphone disconnected. Reconnect it or choose another microphone in setup.");
+      void toggleAssistant();
+    }
+  }, [stream, isAssistantOn]);
 
   const retryCreateAssistant = () => {
     setAssistantStatus("pending");
@@ -1070,6 +1057,37 @@ const VoiceWidget = () => {
 
   return (
     <div className="max-w-4xl mx-auto mb-20 md:mb-0 space-y-6">
+      {showConversation && (
+        <section className="bg-white rounded-xl shadow-xl p-6" aria-label="Live conversation">
+          <div className="flex items-center justify-between gap-3 mb-3">
+            <h2 className="text-lg font-semibold text-gray-900">Live conversation</h2>
+            <button type="button" onClick={() => setConversation([])}
+              className="text-sm text-indigo-700 underline">Clear text</button>
+          </div>
+          <p className="text-sm text-gray-600 mb-3">
+            Shows speech recognized during the call. Hide this panel in Settings under Testing.
+          </p>
+          <div ref={conversationBoxRef} role="log" aria-label="Conversation transcript"
+            aria-live="off"
+            className="h-64 overflow-y-auto rounded-lg border border-gray-200 bg-gray-50 p-4 space-y-3">
+            {conversation.length === 0 && (
+              <p className="text-sm text-gray-500">
+                {isAssistantOn ? "Listening for recognized speech?" : "Start a call to see conversation text."}
+              </p>
+            )}
+            {conversation.map((entry, index) => (
+              <p key={index} className="text-sm text-gray-900 whitespace-pre-wrap break-words">
+                <strong>{entry.role === "user" ? "You" : toyName || "Talkypie"}{": "}</strong>
+                {entry.text}
+                {!entry.final && <span className="text-gray-500"> (recognizing?)</span>}
+              </p>
+            ))}
+          </div>
+          <p className="mt-2 text-xs text-gray-500">
+            Missing text can indicate a microphone, connection, or speech-recognition issue.
+          </p>
+        </section>
+      )}
       {/* Main Voice Widget */}
       <div className="max-w-lg mx-auto bg-white p-8 rounded-xl shadow-xl">
         <div className="space-y-4">
@@ -1131,6 +1149,17 @@ const VoiceWidget = () => {
             </p>
           </div>
 
+          {errorMessage && (
+            <div role="alert" className="mb-4 text-center text-sm text-red-700">
+              <p>{errorMessage}</p>
+              {!stream?.active && (
+                <button type="button" className="underline"
+                  onClick={() => navigate("/permissions" + location.search)}>
+                  Choose a microphone
+                </button>
+              )}
+            </div>
+          )}
           <div className="flex justify-center">
             <div className="flex gap-4">
               <button
