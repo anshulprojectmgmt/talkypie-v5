@@ -289,7 +289,7 @@ const Settings = () => {
               Enable Vapi noise cancellation
             </label>
             <p className="text-sm text-gray-600 mt-2">
-              Off by default to preserve quiet speech. Turn on in noisy environments.
+              Off by default to preserve quiet speech. Available on browsers that support audio processing.
               Saves automatically and applies to the next call.
             </p>
           </div>

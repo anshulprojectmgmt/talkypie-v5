@@ -2,6 +2,7 @@ import React, { useEffect, useState, useRef } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { usePorcupine } from "@picovoice/porcupine-react";
 import Vapi from "@vapi-ai/web";
+import Daily from "@daily-co/daily-js";
 import { WebVoiceProcessor } from "@picovoice/web-voice-processor";
 import {
   FiPhoneCall,
@@ -807,48 +808,44 @@ const VoiceWidget = () => {
         return;
       }
       if (!call) throw new Error("Could not connect the voice call. Try Connect again.");
-      // The installed SDK enables Daily noise cancellation during start().
-      // Apply the user's preference after that setup, through the public API.
       const noiseCancellationEnabled =
         localStorage.getItem("talkypie_vapi_noise_cancellation") === "true";
       const daily = client.getDailyCallObject();
       if (!daily) throw new Error("The microphone connection is unavailable. Try Connect again.");
-      try {
-        // Rebind our managed input after the SDK has initialized its processor.
-        // This is the same capture source used by the local microphone recording.
-        const processorType = noiseCancellationEnabled ? "noise-cancellation" : "none";
-        await daily.updateInputSettings({
-          audio: {
-            settings: { customTrack: track },
-            processor: { type: processorType },
-          },
-        });
-        const applied = await daily.getInputSettings();
-        if (applied.audio?.processor?.type !== processorType) {
-          throw new Error("Microphone processing did not apply.");
+
+      // The constructor already supplies this track. Replacing it after joining
+      // can interrupt mobile capture. Configure only the optional processor.
+      const supportsAudioProcessing = Daily.supportedBrowser().supportsAudioProcessing;
+      if (supportsAudioProcessing) {
+        try {
+          await daily.updateInputSettings({
+            audio: {
+              processor: { type: noiseCancellationEnabled ? "noise-cancellation" : "none" },
+            },
+          });
+        } catch (processingError) {
+          console.warn("Optional audio processing could not be applied:", processingError?.name);
+          if (noiseCancellationEnabled) {
+            try {
+              await daily.updateInputSettings({ audio: { processor: { type: "none" } } });
+            } catch (fallbackError) {
+              console.warn("Audio processing fallback unavailable:", fallbackError?.name);
+            }
+          }
         }
-        if (track.readyState !== "live" || !track.enabled) {
-          throw new Error("The selected microphone stopped during connection.");
-        }
-        client.setMuted(false);
-        setIsMicMuted(false);
-        const published = daily.participants().local?.tracks?.audio;
-        const publishedTrack = published?.persistentTrack || published?.track;
-        if (publishedTrack?.readyState === "ended" || published?.state === "blocked") {
-          throw new Error("The microphone could not be published.");
-        }
-        const selectedDevice = track.getSettings().deviceId;
-        const publishedDevice = publishedTrack?.getSettings().deviceId;
-        if (selectedDevice && publishedDevice && selectedDevice !== publishedDevice) {
-          throw new Error("The call selected a different microphone.");
-        }
-      } catch {
-        throw new Error("Could not connect the selected microphone with its audio settings. Check microphone access and try Connect again.");
       }
+
       if (!mountedRef.current || ended) {
         await client.stop();
         return;
       }
+      // Browser-reported processor settings and device IDs vary on mobile.
+      // A missing setting must not disconnect a live microphone.
+      if (track.readyState !== "live") {
+        throw new Error("The selected microphone disconnected. Check its connection and try again.");
+      }
+      client.setMuted(false);
+      setIsMicMuted(false);
       stopIntroAudio();
       setIsLoading(false);
       setIsAssistantOn(true);
