@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef } from "react";
+import React, { useCallback, useEffect, useState, useRef } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { usePorcupine } from "@picovoice/porcupine-react";
 import Vapi from "@vapi-ai/web";
@@ -24,6 +24,9 @@ import { useMicrophone } from "./contexts/MicrophoneContext";
 import { apiRequest, isUnauthorizedError } from "./config/api";
 import { useAuth } from "./contexts/AuthContext";
 
+import VoiceBoosterControls from "./components/VoiceBoosterControls";
+import { createVoiceBooster, readBoosterSettings, saveBoosterSettings } from "./audio/voiceBooster";
+
 const VoiceWidget = () => {
   // Microphone context
   const { stream, acquireMicrophone, releaseMicrophone } = useMicrophone();
@@ -32,6 +35,7 @@ const VoiceWidget = () => {
   const [isMicMuted, setIsMicMuted] = useState(false);
 
   const toggleMicrophone = () => {
+    if (boosterBusyRef.current) return;
     if (
       vapiRef.current &&
       typeof vapiRef.current.setMuted === "function"
@@ -61,6 +65,99 @@ const VoiceWidget = () => {
 
   const vapiRef = useRef(null);
   const callTrackRef = useRef(null);
+  const boosterRef = useRef(null);
+  const boosterAttachedRef = useRef(false);
+  const boosterBusyRef = useRef(false);
+  const [boosterSettings, setBoosterSettings] = useState(readBoosterSettings);
+  const [boosterSession, setBoosterSession] = useState(null);
+  const [boosterActive, setBoosterActive] = useState(false);
+  const [boosterBusy, setBoosterBusy] = useState(false);
+  const [boosterError, setBoosterError] = useState("");
+
+  const disposeCallBooster = useCallback(() => {
+    boosterRef.current?.dispose();
+    boosterRef.current = null;
+    boosterAttachedRef.current = false;
+    if (mountedRef.current) {
+      setBoosterSession(null);
+      setBoosterActive(false);
+    }
+  }, []);
+
+  const changeBooster = async (next) => {
+    if (boosterBusyRef.current) return;
+    const client = vapiRef.current;
+    if (!isAssistantOnRef.current || !client) {
+      setBoosterSettings(saveBoosterSettings(next));
+      return;
+    }
+    boosterBusyRef.current = true;
+    setBoosterBusy(true);
+    setBoosterError("");
+    const rawTrack = callTrackRef.current;
+    let session = boosterRef.current;
+    const wasAttached = boosterAttachedRef.current;
+    const previousTrack = wasAttached ? session?.outputTrack : rawTrack;
+    const wasMuted = client.isMuted();
+    try {
+      if (!session || session.state === "closed") {
+        session = createVoiceBooster(rawTrack, next);
+        boosterRef.current = session;
+      }
+      // Resume is requested directly from the control click on mobile.
+      await session.resume();
+      if (!mountedRef.current || vapiRef.current !== client) {
+        session.dispose();
+        return;
+      }
+      session.setSettings(next);
+      if (next.enabled && !wasAttached) {
+        try {
+          await client.setInputDevicesAsync({ audioSource: session.outputTrack });
+          if (vapiRef.current !== client) { session.dispose(); return; }
+          client.setMuted(wasMuted);
+          boosterAttachedRef.current = true;
+        } catch (switchError) {
+          if (vapiRef.current !== client) { session.dispose(); return; }
+          try {
+            await client.setInputDevicesAsync({ audioSource: previousTrack });
+            client.setMuted(wasMuted);
+          } catch {
+            detachVapiEventHandlers();
+            vapiRef.current = null;
+            await client.stop().catch(() => {});
+            disposeCallBooster();
+            rawTrack?.stop();
+            callTrackRef.current = null;
+            isAssistantOnRef.current = false;
+            setIsAssistantOn(false);
+            setWakeWordDetected(false);
+            setMediaDetect(false);
+            setErrorMessage("The microphone could not be restored. Tap Connect to reconnect.");
+          }
+          throw switchError;
+        }
+      }
+      if (vapiRef.current !== client) { session.dispose(); return; }
+      setBoosterSession(session);
+      setBoosterActive(Boolean(next.enabled && boosterAttachedRef.current));
+      setBoosterSettings(saveBoosterSettings(next));
+    } catch (error) {
+      if (!wasAttached) {
+        session?.dispose();
+        if (boosterRef.current === session) {
+          boosterRef.current = null;
+          setBoosterSession(null);
+        }
+      }
+      if (mountedRef.current && (vapiRef.current === client || !vapiRef.current)) {
+        setBoosterError(error?.message || "Voice boosting could not be enabled. Try again.");
+      }
+    } finally {
+      boosterBusyRef.current = false;
+      if (mountedRef.current) setBoosterBusy(false);
+    }
+  };
   const connectingRef = useRef(false);
   const mountedRef = useRef(false);
   const wakeProcessorRef = useRef(Promise.resolve());
@@ -374,10 +471,11 @@ const VoiceWidget = () => {
       const client = vapiRef.current;
       vapiRef.current = null;
       client?.stop().catch(() => {});
+      disposeCallBooster();
       callTrackRef.current?.stop();
       releaseMicrophone();
     };
-  }, [releaseMicrophone]);
+  }, [releaseMicrophone, disposeCallBooster]);
 
   const sendBlinkCommand = async () => {
     try {
@@ -677,7 +775,34 @@ const VoiceWidget = () => {
       const track = input.clone();
       callTrackRef.current = track;
       setConversation([]);
-      const client = new Vapi(vapiPublicKey, undefined, undefined, { audioSource: track });
+      const preferences = readBoosterSettings();
+      setBoosterSettings(preferences);
+      setBoosterError("");
+      let callInput = track;
+      if (preferences.enabled) {
+        let session;
+        try {
+          session = createVoiceBooster(track, preferences);
+          boosterRef.current = session;
+          await session.resume();
+          if (!mountedRef.current || callTrackRef.current !== track) {
+            session.dispose();
+            return;
+          }
+          session.setSettings(preferences);
+          callInput = session.outputTrack;
+          boosterAttachedRef.current = true;
+          setBoosterSession(session);
+        } catch (error) {
+          session?.dispose();
+          if (boosterRef.current === session) boosterRef.current = null;
+          if (mountedRef.current) {
+            setBoosterError("The call is using your normal microphone. Tap Enable booster to allow processing.");
+          }
+        }
+      }
+      if (!mountedRef.current || callTrackRef.current !== track) return;
+      const client = new Vapi(vapiPublicKey, undefined, undefined, { audioSource: callInput });
       vapiRef.current = client;
       let ended = false;
       const finishCall = () => {
@@ -686,6 +811,7 @@ const VoiceWidget = () => {
         if (vapiRef.current !== client) return;
         detachVapiEventHandlers();
         stopIntroAudio();
+        disposeCallBooster();
         track.stop();
         callTrackRef.current = null;
         vapiRef.current = null;
@@ -848,6 +974,7 @@ const VoiceWidget = () => {
       setIsMicMuted(false);
       stopIntroAudio();
       setIsLoading(false);
+      setBoosterActive(boosterAttachedRef.current && preferences.enabled);
       setIsAssistantOn(true);
       isAssistantOnRef.current = true;
     } catch (error) {
@@ -858,6 +985,7 @@ const VoiceWidget = () => {
       const client = vapiRef.current;
       vapiRef.current = null;
       client?.stop().catch(() => {});
+      disposeCallBooster();
       callTrackRef.current?.stop();
       callTrackRef.current = null;
       setIsLoading(false);
@@ -904,6 +1032,7 @@ const VoiceWidget = () => {
       const client = vapiRef.current;
       vapiRef.current = null;
       client?.stop().catch(() => {});
+      disposeCallBooster();
       callTrackRef.current?.stop();
       callTrackRef.current = null;
       setIsAssistantOn(false);
@@ -1085,6 +1214,11 @@ const VoiceWidget = () => {
           </p>
         </section>
       )}
+      <VoiceBoosterControls settings={boosterSettings} onChange={changeBooster}
+        session={boosterSession} active={boosterActive} muted={isMicMuted}
+        inCall={isAssistantOn} busy={isLoading || boosterBusy}
+        microphoneLabel={stream?.getAudioTracks()[0]?.label || ""}
+        error={boosterError} />
       {/* Main Voice Widget */}
       <div className="max-w-lg mx-auto bg-white p-8 rounded-xl shadow-xl">
         <div className="space-y-4">
@@ -1189,7 +1323,7 @@ const VoiceWidget = () => {
                         ? "bg-red-600 text-white hover:bg-red-700"
                         : "bg-blue-600 text-white hover:bg-blue-700"
                   }`}
-                  disabled={!stream}
+                  disabled={!stream || boosterBusy}
                   title={
                     !stream
                       ? "Microphone unavailable"

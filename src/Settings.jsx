@@ -3,7 +3,11 @@ import { useNavigate } from 'react-router-dom';
 import { FaRobot, FaComments, FaMicrophoneAlt, FaKey, FaSave, FaEdit, FaBluetooth, FaCheck, FaTimes, FaClock, FaMoon } from 'react-icons/fa';
 import { MdToys } from 'react-icons/md';
 
+import VoiceBoosterControls from "./components/VoiceBoosterControls";
+import { readBoosterSettings, saveBoosterSettings } from "./audio/voiceBooster";
+
 const Settings = () => {
+  const [boosterSettings, setBoosterSettings] = useState(readBoosterSettings);
   const navigate = useNavigate();
   const [showConversation, setShowConversation] = useState(
     () => localStorage.getItem('talkypie_show_conversation') === 'true'
@@ -293,6 +297,9 @@ const Settings = () => {
               Saves automatically and applies to the next call.
             </p>
           </div>
+
+          <VoiceBoosterControls settings={boosterSettings} defaultsOnly
+            onChange={(next) => setBoosterSettings(saveBoosterSettings(next))} />
 
           {/* Toy Configuration */}
           <div className="bg-gradient-to-r from-purple-50 to-pink-50 rounded-xl p-6 border border-purple-200">
