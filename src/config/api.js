@@ -1,6 +1,6 @@
-const DEFAULT_API_BASE_URL = "http://localhost:5000";
+// const DEFAULT_API_BASE_URL = "http://localhost:5000";
 // const DEFAULT_API_BASE_URL = "https://v8nzlq5n-5000.inc1.devtunnels.ms/";
-// const DEFAULT_API_BASE_URL = "https://talkypie-backend-test-repo.onrender.com";
+const DEFAULT_API_BASE_URL = "https://talkypie-backend-test-repo.onrender.com";
 const API_BASE_URL = (
   import.meta.env.VITE_API_BASE_URL || DEFAULT_API_BASE_URL
 ).replace(/\/+$/, "");
